@@ -1,5 +1,15 @@
 package com.ayush.deathcam.director;
 
-// TODO(M3): Base interface/class for cinematic shots.
+import com.ayush.deathcam.playback.ReplaySession;
+import net.minecraft.client.multiplayer.ClientLevel;
+
+/**
+ * Contract for a single cinematic camera shot driven over real elapsed seconds.
+ */
 public interface Shot {
+    void update(double elapsedSeconds, double deltaSeconds, CameraRig rig, ReplaySession session, ClientLevel level);
+
+    boolean isFinished(double elapsedSeconds);
+
+    double getPlannedDurationSeconds();
 }

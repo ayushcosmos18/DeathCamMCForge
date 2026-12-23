@@ -1,5 +1,18 @@
 package com.ayush.deathcam.analysis;
 
-// TODO(M2): Hold analyzed death context (killerType, killerEntity, directEntity, deathTick, shotStartTick).
-public class DeathContext {
+import net.minecraft.world.phys.Vec3;
+
+/**
+ * Analyzed context for a player death, passed to the CinematicDirector.
+ */
+public record DeathContext(
+        KillerType killerType,
+        int killerEntityId,
+        int directEntityId,
+        long deathTick,
+        long shotStartTick,
+        Vec3 deathPos,
+        Vec3 focusPos,
+        String damageMsgId
+) {
 }

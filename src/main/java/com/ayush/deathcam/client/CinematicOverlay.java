@@ -1,5 +1,9 @@
 package com.ayush.deathcam.client;
 
-// TODO(M6): Cinematic letterbox bars and fade transitions.
-public class CinematicOverlay {
+/**
+ * Legacy overlay stub; playback HUD and subtle letterbox controls now live in DeathCamScreen.
+ */
+public final class CinematicOverlay {
+    private CinematicOverlay() {
+    }
 }
