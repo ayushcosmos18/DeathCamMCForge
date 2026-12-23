@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.ayush.deathcam.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "deathcam.refmap.json",
+  "client": [
+    "CameraMixin",
+    "ClientPacketListenerMixin",
+    "EntityRenderDispatcherMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
