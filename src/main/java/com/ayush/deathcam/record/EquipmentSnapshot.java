@@ -17,6 +17,15 @@ public final class EquipmentSnapshot {
         this.stacks = stacks;
     }
 
+    public static EquipmentSnapshot of(ItemStack[] stacks) {
+        ItemStack[] copy = new ItemStack[SLOTS.length];
+        for (int i = 0; i < SLOTS.length; i++) {
+            ItemStack s = (stacks != null && i < stacks.length && stacks[i] != null) ? stacks[i] : ItemStack.EMPTY;
+            copy[i] = s.isEmpty() ? ItemStack.EMPTY : s.copy();
+        }
+        return new EquipmentSnapshot(copy);
+    }
+
     public static EquipmentSnapshot capture(LivingEntity entity) {
         ItemStack[] copy = new ItemStack[SLOTS.length];
         for (int i = 0; i < SLOTS.length; i++) {

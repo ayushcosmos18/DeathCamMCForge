@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Immutable per-entity per-tick state snapshot for ghost playback.
+ * Immutable per-entity per-tick state snapshot for ghost playback and telemetry.
  */
 public record EntityFrame(
         int id,
@@ -33,6 +33,8 @@ public record EntityFrame(
         float limbSpeed,
         float swing,
         int hurtTime,
+        int useItemTicks,
+        float health,
         byte flags,
         @Nullable List<SynchedEntityData.DataValue<?>> dataChanges,
         @Nullable EquipmentSnapshot equipment
@@ -41,6 +43,9 @@ public record EntityFrame(
     public static final byte FLAG_LIVING = 1 << 1;
     public static final byte FLAG_PROJECTILE = 1 << 2;
     public static final byte FLAG_LOCAL_PLAYER = 1 << 3;
+    public static final byte FLAG_SPRINTING = 1 << 4;
+    public static final byte FLAG_CROUCHING = 1 << 5;
+    public static final byte FLAG_INVISIBLE = 1 << 6;
 
     public boolean isOnFire() {
         return (flags & FLAG_ON_FIRE) != 0;
@@ -58,12 +63,23 @@ public record EntityFrame(
         return (flags & FLAG_LOCAL_PLAYER) != 0;
     }
 
+    public boolean isSprinting() {
+        return (flags & FLAG_SPRINTING) != 0;
+    }
+
+    public boolean isCrouching() {
+        return (flags & FLAG_CROUCHING) != 0;
+    }
+
+    public boolean isInvisible() {
+        return (flags & FLAG_INVISIBLE) != 0;
+    }
+
     /**
      * Conservative memory estimate in bytes for enforcing the ring buffer cap.
      */
     public int estimateBytes() {
-        // Object header + 9 doubles (72) + 6 floats (24) + 2 ints (8) + byte + refs
-        int bytes = 192;
+        int bytes = 208;
         if (dataChanges != null) {
             bytes += 32 + dataChanges.size() * 48;
         }

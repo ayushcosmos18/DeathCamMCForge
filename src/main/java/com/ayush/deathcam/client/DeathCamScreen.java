@@ -2,65 +2,79 @@ package com.ayush.deathcam.client;
 
 import com.ayush.deathcam.director.CinematicDirector;
 import com.ayush.deathcam.playback.ReplaySession;
+import com.ayush.deathcam.record.BlockDiffTracker;
+import com.ayush.deathcam.record.DamageTracker;
+import com.ayush.deathcam.storage.ReplayStorage;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import org.lwjgl.glfw.GLFW;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Clean, modern floating movie-player UI for DeathCam.
- * Uses soft edge gradients instead of heavy black slabs, borderless translucent pills,
- * segmented speed/camera controls, and a responsive scrub bar with timestamps.
+ * Minimalist broadcast / film HUD for DeathCam.
+ * - Zero rounded rectangles or noisy boxes
+ * - Pure black letterbox bars (0xFF000000) with crisp 1px hairline rules (0x66FFFFFF)
+ * - Auto-hiding playback controls (fade in 150ms on move/key, fade out after 2.0s idle)
+ * - Story-driven scrub bar with Red (fatal), Amber (damage), and White (explosion) notches
+ * - Impact freeze-frame Kill Card with compact telemetry chips (DIST, KILLER HP)
+ * - Hold SPACE or R (0.5s) to quick-respawn with a linear fill indicator
  */
 public final class DeathCamScreen extends Screen {
-    private static final double FADE_IN_SECONDS = 0.30;
+    private static final double FADE_IN_SECONDS = 0.25;
+    private static final double IDLE_HIDE_SECONDS = 2.0;
+    private static final double UI_FADE_SECONDS = 0.15;
+    private static final double HOLD_RESPAWN_SECONDS = 0.5;
 
-    // Color palette — dark translucent cinema glass
-    private static final int COL_TEXT_PRIMARY   = 0xF5FFFFFF;
-    private static final int COL_TEXT_SECONDARY = 0xAAFFFFFF;
-    private static final int COL_TEXT_MUTED     = 0x77FFFFFF;
-    private static final int COL_PILL_BG        = 0x33FFFFFF;
-    private static final int COL_PILL_HOVER     = 0x55FFFFFF;
-    private static final int COL_PILL_ACTIVE    = 0xEEFFFFFF;
-    private static final int COL_ACCENT_TEXT    = 0xFF141820;
-    private static final int COL_RESPAWN_BG     = 0xCC34A853;
-    private static final int COL_RESPAWN_HOVER  = 0xEE3FC060;
-    private static final int COL_SCRUB_TRACK    = 0x44FFFFFF;
-    private static final int COL_SCRUB_FILL     = 0xF0FFFFFF;
-    private static final int COL_SCRUB_HANDLE   = 0xFFFFFFFF;
-    private static final int COL_SEG_BG         = 0x26000000;
-    private static final int COL_DIVIDER        = 0x33FFFFFF;
+    private static final int COL_BLACK      = 0xFF000000;
+    private static final int COL_HAIRLINE   = 0x66FFFFFF;
+    private static final int COL_WHITE      = 0xFFFFFFFF;
+    private static final int COL_MUTED      = 0xFFAAAAAA;
+    private static final int COL_NOTCH_FATAL = 0xFFE53935;
+    private static final int COL_NOTCH_DMG   = 0xFFFFB300;
+    private static final int COL_TRACK      = 0x44FFFFFF;
 
-    private record UiButton(
-            int x, int y, int w, int h,
-            String label,
-            String hint,
-            Runnable action,
-            Style style,
-            boolean active
-    ) {
-        enum Style { GHOST, PRIMARY, SEGMENT, RESPAWN, ICON }
-
+    private record CmdItem(int x, int y, int w, int h, String label, Runnable action, boolean active) {
         boolean contains(double mx, double my) {
             return mx >= x && mx <= x + w && my >= y && my <= y + h;
         }
     }
 
     private final Screen vanillaDeathScreen;
-    private final List<UiButton> buttons = new ArrayList<>();
+    private final boolean theaterMode;
+    private final List<CmdItem> items = new ArrayList<>();
+
     private int scrubX, scrubY, scrubW;
     private boolean draggingScrub = false;
-    private boolean uiHidden = false;
+    private boolean draggingOrbit = false;
+    private boolean draggingPan = false;
+    private boolean forceHidden = false;
+
+    private long lastInteractionNano = System.nanoTime();
+    private long lastRenderNano = System.nanoTime();
+    private float controlsAlpha = 0.0f;
+
+    // Hold-to-respawn state
+    private boolean holdingRespawnKey = false;
+    private double holdRespawnProgress = 0.0;
+
+    // Save toast feedback
+    private String toastText = null;
+    private long toastUntilNano = 0L;
 
     public DeathCamScreen(Screen vanillaDeathScreen) {
+        this(vanillaDeathScreen, false);
+    }
+
+    public DeathCamScreen(Screen vanillaDeathScreen, boolean theaterMode) {
         super(Component.literal("DeathCam"));
         this.vanillaDeathScreen = vanillaDeathScreen;
+        this.theaterMode = theaterMode;
     }
 
     @Override
@@ -73,362 +87,354 @@ public final class DeathCamScreen extends Screen {
         return false;
     }
 
-    private void buildLayout(int w, int h) {
-        buttons.clear();
+    private void markActive() {
+        lastInteractionNano = System.nanoTime();
+    }
+
+    private void buildLayout(int w, int h, int topBarH, int botBarH) {
+        items.clear();
         CinematicDirector director = ClientEvents.getDirector();
         ReplaySession session = ClientEvents.getReplaySession();
-        Font f = this.font;
 
-        int padX = Math.max(16, Math.min(36, w / 28));
+        int padX = Math.max(12, Math.min(24, w / 30));
+        int rowY = h - botBarH + (botBarH / 2) + 2;
+        int rowH = 15;
 
-        // ── Top-right floating actions: Hide UI | Respawn | Title ──
-        int topY = 12;
-        int topH = 20;
+        scrubX = padX;
+        scrubW = Math.max(80, w - padX * 2);
+        scrubY = h - botBarH + 9;
+
+        // Right group laid out first so we know exact safe X limit for left group (ZERO overlap guaranteed!)
         int rx = w - padX;
+        String exitLabel = theaterMode ? "BACK" : "RESPAWN";
+        int exitW = font.width(exitLabel) + 8;
+        rx -= exitW;
+        items.add(new CmdItem(rx, rowY, exitW, rowH, exitLabel, this::doPrimaryExit, true));
 
-        int titleW = f.width("Title") + 16;
-        rx -= titleW;
-        buttons.add(new UiButton(rx, topY, titleW, topH, "Title", "Return to main menu",
-                this::returnToTitle, UiButton.Style.GHOST, false));
-
-        rx -= 6;
-        int respawnW = f.width("Respawn") + 22;
-        rx -= respawnW;
-        buttons.add(new UiButton(rx, topY, respawnW, topH, "Respawn", "Respawn now",
-                this::doRespawn, UiButton.Style.RESPAWN, false));
-
-        rx -= 6;
-        int hideW = f.width("Hide UI") + 16;
+        rx -= 10;
+        int hideW = font.width("HIDE") + 6;
         rx -= hideW;
-        buttons.add(new UiButton(rx, topY, hideW, topH, "Hide UI", "H — click anywhere to show",
-                () -> uiHidden = true, UiButton.Style.GHOST, false));
+        items.add(new CmdItem(rx, rowY, hideW, rowH, "HIDE", () -> forceHidden = true, false));
 
-        // ── Bottom transport area ──
-        int bottomPad = 14;
-        int rowH = 22;
-        int rowY = h - bottomPad - rowH;
+        rx -= 10;
+        int cfgW = font.width("CONFIG") + 6;
+        rx -= cfgW;
+        items.add(new CmdItem(rx, rowY, cfgW, rowH, "CONFIG",
+                () -> Minecraft.getInstance().setScreen(new DeathCamSettingsScreen(this)), false));
 
-        // Scrub bar sits cleanly above the control row with time labels on each end
-        int timeLabelW = f.width("00.0s") + 8;
-        scrubX = padX + timeLabelW;
-        scrubW = Math.max(80, w - 2 * (padX + timeLabelW));
-        scrubY = rowY - 16;
-
-        // Centered floating transport row:
-        // [ ⏮ ] [  ❚❚  ]   |   Auto  0.25x  0.5x  1x   |   Auto  Player  Killer  Witness
-        int restartW = 24;
-        int playW = 34;
-        String[] speedLabels = {"Auto", "0.25x", "0.5x", "1x"};
-        Double[] speedValues = {null, 0.25, 0.50, 1.00};
-        String[] camLabels = {"Auto", "Player", "Killer", "Witness"};
-        CinematicDirector.CameraMode[] camValues = {
-                CinematicDirector.CameraMode.AUTO,
-                CinematicDirector.CameraMode.ORBIT_PLAYER,
-                CinematicDirector.CameraMode.ORBIT_KILLER,
-                CinematicDirector.CameraMode.BYSTANDER
-        };
-
-        int speedGroupW = 0;
-        for (String s : speedLabels) speedGroupW += f.width(s) + 12;
-        int camGroupW = 0;
-        for (String c : camLabels) camGroupW += f.width(c) + 12;
-
-        int divGap = 16;
-        int compactThreshold = restartW + 6 + playW + divGap + speedGroupW + divGap + camGroupW + 2 * padX;
-        boolean compact = w < compactThreshold;
-
-        int totalW;
-        if (compact) {
-            totalW = restartW + 6 + playW + 10 + 58 + 10 + 78;
-        } else {
-            totalW = restartW + 6 + playW + divGap + speedGroupW + divGap + camGroupW;
+        if (!theaterMode) {
+            rx -= 10;
+            int saveW = font.width("SAVE") + 6;
+            rx -= saveW;
+            items.add(new CmdItem(rx, rowY, saveW, rowH, "SAVE", this::saveClip, false));
         }
 
-        int cx = (w - totalW) / 2;
+        int leftLimitX = rx - 14;
 
-        // Playback icons
-        buttons.add(new UiButton(cx, rowY, restartW, rowH, "⏮", "R — Restart loop",
-                () -> director.restart(session), UiButton.Style.ICON, false));
-        cx += restartW + 6;
+        // Left group: strictly stops before leftLimitX
+        int lx = padX;
+        String playLabel = session.isPaused() ? "PLAY" : "PAUSE";
+        lx = addItemIfFits(lx, rowY, leftLimitX, playLabel, session::togglePaused, !session.isPaused());
+        lx = addItemIfFits(lx, rowY, leftLimitX, "↺", () -> director.restart(session), false);
 
-        String playGlyph = session.isPaused() ? "▶" : "❚❚";
-        buttons.add(new UiButton(cx, rowY, playW, rowH, playGlyph, "SPACE — Play / Pause",
-                session::togglePaused, UiButton.Style.PRIMARY, !session.isPaused()));
-        cx += playW;
+        String speedLabel = session.getManualSpeedOverride() == null
+                ? "AUTO"
+                : String.format("%.2fx", session.getManualSpeedOverride());
+        lx = addItemIfFits(lx, rowY, leftLimitX, speedLabel, session::cycleSpeedMode, session.getManualSpeedOverride() != null);
 
-        if (compact) {
-            cx += 10;
-            String sp = session.getManualSpeedOverride() == null ? "Auto" : String.format("%.2fx", session.getManualSpeedOverride());
-            buttons.add(new UiButton(cx, rowY, 58, rowH, sp, "S — Cycle speed",
-                    session::cycleSpeedMode, UiButton.Style.GHOST, false));
-            cx += 58 + 10;
-            buttons.add(new UiButton(cx, rowY, 78, rowH, director.getCameraMode().getLabel(), "C / B — Camera",
-                    () -> director.nextBystander(session), UiButton.Style.GHOST, false));
-        } else {
-            // Speed segmented control
-            cx += divGap;
-            Double curSpeed = session.getManualSpeedOverride();
-            for (int i = 0; i < speedLabels.length; i++) {
-                final Double target = speedValues[i];
-                boolean isActive = (target == null && curSpeed == null)
-                        || (target != null && curSpeed != null && Math.abs(target - curSpeed) < 0.02);
-                int sw = f.width(speedLabels[i]) + 12;
-                buttons.add(new UiButton(cx, rowY, sw, rowH, speedLabels[i],
-                        "Speed: " + speedLabels[i],
-                        () -> setSpeed(session, target),
-                        UiButton.Style.SEGMENT, isActive));
-                cx += sw;
-            }
+        String camLabel = "CAM: " + director.getCameraMode().getLabel().toUpperCase();
+        lx = addItemIfFits(lx, rowY, leftLimitX, camLabel, director::cycleCameraMode,
+                director.getCameraMode() != CinematicDirector.CameraMode.AUTO);
 
-            // Camera segmented control
-            cx += divGap;
-            CinematicDirector.CameraMode curCam = director.getCameraMode();
-            for (int i = 0; i < camLabels.length; i++) {
-                final CinematicDirector.CameraMode mode = camValues[i];
-                boolean isActive = curCam == mode;
-                int cw = f.width(camLabels[i]) + 12;
-                String hint = mode == CinematicDirector.CameraMode.BYSTANDER
-                        ? "B — Cycle nearby witness"
-                        : "Camera: " + camLabels[i];
-                buttons.add(new UiButton(cx, rowY, cw, rowH, camLabels[i], hint,
-                        () -> {
-                            if (mode == CinematicDirector.CameraMode.BYSTANDER) {
-                                director.nextBystander(session);
-                            } else {
-                                setCameraMode(director, mode);
-                            }
-                        },
-                        UiButton.Style.SEGMENT, isActive));
-                cx += cw;
-            }
+        if (!session.getNearbyBystanderIds(24.0).isEmpty()) {
+            addItemIfFits(lx, rowY, leftLimitX, "WITNESS", () -> director.nextBystander(session),
+                    director.getCameraMode() == CinematicDirector.CameraMode.BYSTANDER);
         }
     }
 
-    private void setSpeed(ReplaySession session, Double target) {
-        if (target == null) {
-            while (session.getManualSpeedOverride() != null) {
-                session.cycleSpeedMode();
-            }
-        } else {
-            for (int i = 0; i < 4; i++) {
-                Double cur = session.getManualSpeedOverride();
-                if (cur != null && Math.abs(cur - target) < 0.02) {
-                    return;
-                }
-                session.cycleSpeedMode();
-            }
+    private int addItemIfFits(int x, int y, int maxX, String label, Runnable action, boolean active) {
+        int w = font.width(label) + 6;
+        if (x + w > maxX) {
+            return x;
         }
-    }
-
-    private void setCameraMode(CinematicDirector director, CinematicDirector.CameraMode target) {
-        for (int i = 0; i < 4; i++) {
-            if (director.getCameraMode() == target) {
-                return;
-            }
-            director.cycleCameraMode();
-        }
+        items.add(new CmdItem(x, y, w, 15, label, action, active));
+        return x + w + 8;
     }
 
     @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTick) {
+    public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
         if (!ClientEvents.isReplayActive()) {
             Minecraft mc = Minecraft.getInstance();
             mc.setScreen(null);
             mc.mouseHandler.grabMouse();
             return;
         }
-        if (uiHidden) {
-            return;
+
+        long now = System.nanoTime();
+        double dt = Math.min(0.1, (now - lastRenderNano) / 1_000_000_000.0);
+        lastRenderNano = now;
+
+        // Handle hold-to-respawn (0.5s)
+        if (!theaterMode && holdingRespawnKey) {
+            holdRespawnProgress = Math.min(1.0, holdRespawnProgress + dt / HOLD_RESPAWN_SECONDS);
+            if (holdRespawnProgress >= 1.0) {
+                holdingRespawnKey = false;
+                holdRespawnProgress = 0.0;
+                doPrimaryExit();
+                return;
+            }
+        } else {
+            holdRespawnProgress = Math.max(0.0, holdRespawnProgress - dt * 3.0);
         }
+
+        // Auto-hide controls fade calculation (150ms fade, 2.0s idle timeout)
+        double idleSec = (now - lastInteractionNano) / 1_000_000_000.0;
+        boolean shouldShow = !forceHidden && (draggingScrub || idleSec < IDLE_HIDE_SECONDS);
+        float targetAlpha = shouldShow ? 1.0f : 0.0f;
+        float step = (float) (dt / UI_FADE_SECONDS);
+        controlsAlpha = Mth.clamp(controlsAlpha + (targetAlpha > controlsAlpha ? step : -step), 0.0f, 1.0f);
 
         CinematicDirector director = ClientEvents.getDirector();
         ReplaySession session = ClientEvents.getReplaySession();
-        buildLayout(width, height);
 
-        int padX = Math.max(16, Math.min(36, width / 28));
+        int topBarH = Math.max(30, (int) Math.round(height * 0.075));
+        int botBarH = Math.max(42, (int) Math.round(height * 0.105));
 
-        // ── Soft cinematic edge gradients (no harsh solid black bars!) ──
-        graphics.fillGradient(0, 0, width, 56, 0x8A000000, 0x00000000);
-        graphics.fillGradient(0, height - 88, width, height, 0x00000000, 0xBD000000);
+        // ── Pure black letterbox bars + crisp 1px hairline rules ──
+        g.fill(0, 0, width, topBarH, COL_BLACK);
+        g.fill(0, height - botBarH, width, height, COL_BLACK);
+        g.fill(0, topBarH, width, topBarH + 1, COL_HAIRLINE);
+        g.fill(0, height - botBarH - 1, width, height - botBarH, COL_HAIRLINE);
 
-        // ── Top-left clean status title ──
-        String title = formatHeader(director);
-        String subtitle = director.getShotName();
-        if (session.isPaused()) {
-            subtitle += "  •  Paused";
+        // Poll continuous WASD/QE 3D Free Camera flight keys
+        Minecraft mc = Minecraft.getInstance();
+        long win = mc.getWindow().getWindow();
+        double fwd = (GLFW.glfwGetKey(win, GLFW.GLFW_KEY_W) == GLFW.GLFW_PRESS ? 1 : 0)
+                - (GLFW.glfwGetKey(win, GLFW.GLFW_KEY_S) == GLFW.GLFW_PRESS ? 1 : 0);
+        double right = (GLFW.glfwGetKey(win, GLFW.GLFW_KEY_D) == GLFW.GLFW_PRESS ? 1 : 0)
+                - (GLFW.glfwGetKey(win, GLFW.GLFW_KEY_A) == GLFW.GLFW_PRESS ? 1 : 0);
+        double up = (GLFW.glfwGetKey(win, GLFW.GLFW_KEY_E) == GLFW.GLFW_PRESS ? 1 : 0)
+                - (GLFW.glfwGetKey(win, GLFW.GLFW_KEY_Q) == GLFW.GLFW_PRESS ? 1 : 0);
+        if (fwd != 0 || right != 0 || up != 0) {
+            ClientEvents.getDirector().moveFree(fwd, right, up, dt);
+        }
+
+        // Always-visible top-left broadcast death header
+        String killerLabel = director.getContext() != null ? director.getContext().killerType().name() : "UNKNOWN";
+        String topTag = "FATAL // " + killerLabel;
+        g.drawString(font, topTag, 20, 7, COL_WHITE, true);
+
+        String subMsg;
+        if (director.getCameraMode() == CinematicDirector.CameraMode.BYSTANDER
+                || director.getCameraMode() == CinematicDirector.CameraMode.FREE) {
+            subMsg = director.getShotName();
         } else {
-            subtitle += String.format("  •  %.2fx", session.getCurrentSpeed());
-        }
-        graphics.drawString(font, title, padX, 12, COL_TEXT_PRIMARY, true);
-        graphics.drawString(font, subtitle, padX, 24, COL_TEXT_SECONDARY, false);
-
-        // ── Segmented group backdrops ──
-        // Draw a subtle soft pill behind contiguous SEGMENT buttons for crisp grouping
-        int segStart = -1;
-        for (int i = 0; i <= buttons.size(); i++) {
-            boolean isSeg = i < buttons.size() && buttons.get(i).style == UiButton.Style.SEGMENT;
-            boolean breakGroup = isSeg && segStart >= 0 && buttons.get(i).x > buttons.get(i - 1).x + buttons.get(i - 1).w + 2;
-            if ((!isSeg || breakGroup) && segStart >= 0) {
-                UiButton first = buttons.get(segStart);
-                UiButton last = buttons.get(i - 1);
-                fillRounded(graphics, first.x - 2, first.y - 2, (last.x + last.w) - first.x + 4, first.h + 4, COL_SEG_BG);
-                segStart = -1;
-            }
-            if (isSeg && segStart < 0) {
-                segStart = i;
+            subMsg = session.getDeathMessageText();
+            if (subMsg == null || subMsg.isEmpty()) {
+                subMsg = director.getShotName();
             }
         }
+        g.drawString(font, subMsg, 20, 18, COL_MUTED, false);
 
-        // ── Render buttons + track hovered hint ──
-        String hoveredHint = null;
-        for (UiButton btn : buttons) {
-            boolean hover = btn.contains(mouseX, mouseY);
-            if (hover) {
-                hoveredHint = btn.hint;
-            }
-
-            int bg;
-            int fg;
-            switch (btn.style) {
-                case RESPAWN -> {
-                    bg = hover ? COL_RESPAWN_HOVER : COL_RESPAWN_BG;
-                    fg = COL_TEXT_PRIMARY;
-                }
-                case PRIMARY -> {
-                    bg = hover ? 0xFFFFFFFF : 0xDDFFFFFF;
-                    fg = COL_ACCENT_TEXT;
-                }
-                case SEGMENT -> {
-                    if (btn.active) {
-                        bg = COL_PILL_ACTIVE;
-                        fg = COL_ACCENT_TEXT;
-                    } else {
-                        bg = hover ? COL_PILL_BG : 0x00000000;
-                        fg = hover ? COL_TEXT_PRIMARY : COL_TEXT_SECONDARY;
-                    }
-                }
-                case ICON -> {
-                    bg = hover ? COL_PILL_HOVER : COL_PILL_BG;
-                    fg = COL_TEXT_PRIMARY;
-                }
-                default -> { // GHOST
-                    bg = hover ? COL_PILL_HOVER : COL_PILL_BG;
-                    fg = COL_TEXT_PRIMARY;
-                }
-            }
-
-            if (bg != 0) {
-                fillRounded(graphics, btn.x, btn.y, btn.w, btn.h, bg);
-            }
-
-            int tw = font.width(btn.label);
-            int tx = btn.x + (btn.w - tw) / 2;
-            int ty = btn.y + (btn.h - font.lineHeight) / 2 + 1;
-            graphics.drawString(font, btn.label, tx, ty, fg, false);
+        // Always-visible subtle bottom-right prompt when controls are auto-hidden
+        if (controlsAlpha < 0.15f && !forceHidden) {
+            String prompt = theaterMode ? "[ESC] BACK TO LIBRARY" : "[HOLD SPACE] RESPAWN";
+            int pw = font.width(prompt);
+            int py = height - (botBarH + font.lineHeight) / 2;
+            g.drawString(font, prompt, width - 20 - pw, py, 0xBBFFFFFF, false);
         }
 
-        // ── Modern timeline scrub bar with left/right timestamps ──
-        double spanSec = Math.max(0.1, (session.getEndTick() - session.getStartTick()) / 20.0);
-        double curSec = Math.max(0.0, (session.getReplayTick() - session.getStartTick()) / 20.0);
-        double frac = session.getProgressFraction();
-
-        String leftTime = String.format("%.1fs", curSec);
-        String rightTime = String.format("%.1fs", spanSec);
-        int textY = scrubY + 1;
-        graphics.drawString(font, leftTime, padX, textY, COL_TEXT_SECONDARY, false);
-        graphics.drawString(font, rightTime, width - padX - font.width(rightTime), textY, COL_TEXT_MUTED, false);
-
-        boolean scrubHover = draggingScrub || (mouseX >= scrubX - 6 && mouseX <= scrubX + scrubW + 6
-                && mouseY >= scrubY - 6 && mouseY <= scrubY + 14);
-        int trackH = scrubHover ? 4 : 2;
-        int trackY = scrubY + 4 - trackH / 2;
-        graphics.fill(scrubX, trackY, scrubX + scrubW, trackY + trackH, COL_SCRUB_TRACK);
-        int fillW = (int) Math.round(scrubW * frac);
-        if (fillW > 0) {
-            graphics.fill(scrubX, trackY, scrubX + fillW, trackY + trackH, COL_SCRUB_FILL);
-        }
-        int knobX = scrubX + fillW;
-        int knobR = scrubHover ? 4 : 3;
-        fillRounded(graphics, knobX - knobR, scrubY + 4 - knobR, knobR * 2, knobR * 2, COL_SCRUB_HANDLE);
-
-        // ── Subtle bottom shortcut hint on hover ──
-        if (hoveredHint != null && !hoveredHint.isEmpty()) {
-            int hw = font.width(hoveredHint);
-            graphics.drawString(font, hoveredHint, (width - hw) / 2, height - 10, COL_TEXT_MUTED, false);
+        // ── Impact Freeze-Frame Kill Card (0.6s at fatal tick) ──
+        if (session.isFreezeFrameActive()) {
+            renderKillCard(g, session);
         }
 
-        // ── Brief initial fade-in only ──
+        // ── Auto-hiding playback controls ──
+        if (controlsAlpha > 0.02f) {
+            int alphaByte = Mth.clamp(Math.round(controlsAlpha * 255.0f), 0, 255);
+            buildLayout(width, height, topBarH, botBarH);
+
+            // Scrub track (2px) + white fill
+            double frac = session.getProgressFraction();
+            g.fill(scrubX, scrubY, scrubX + scrubW, scrubY + 2, withAlpha(COL_TRACK, alphaByte));
+            int fillW = (int) Math.round(scrubW * frac);
+            if (fillW > 0) {
+                g.fill(scrubX, scrubY, scrubX + fillW, scrubY + 2, withAlpha(COL_WHITE, alphaByte));
+            }
+
+            // Story-driven 1px vertical event notches
+            double span = Math.max(1.0, session.getEndTick() - session.getStartTick());
+            // Amber: prior damage ticks
+            for (DamageTracker.DamageRecord dr : session.getDamageMarkers()) {
+                double df = Mth.clamp((dr.gameTick() - session.getStartTick()) / span, 0.0, 1.0);
+                int nx = scrubX + (int) Math.round(scrubW * df);
+                g.fill(nx, scrubY - 3, nx + 1, scrubY + 5, withAlpha(COL_NOTCH_DMG, alphaByte));
+            }
+            // White: explosions / cuts
+            for (BlockDiffTracker.ExplosionEvent ex : ClientEvents.getBlockDiffTracker().getFrozenExplosions()) {
+                double ef = Mth.clamp((ex.gameTick() - session.getStartTick()) / span, 0.0, 1.0);
+                int nx = scrubX + (int) Math.round(scrubW * ef);
+                g.fill(nx, scrubY - 4, nx + 1, scrubY + 6, withAlpha(COL_WHITE, alphaByte));
+            }
+            // Red: fatal hit notch at end
+            int fx = scrubX + scrubW - 1;
+            g.fill(fx, scrubY - 4, fx + 1, scrubY + 6, withAlpha(COL_NOTCH_FATAL, alphaByte));
+
+            // Playhead tick mark
+            int px = scrubX + fillW;
+            g.fill(px - 1, scrubY - 3, px + 1, scrubY + 5, withAlpha(COL_WHITE, alphaByte));
+
+            // Crisp text command items with subtle hover highlight & active underline
+            for (CmdItem item : items) {
+                boolean hover = item.contains(mouseX, mouseY);
+                if (hover) {
+                    g.fill(item.x, item.y, item.x + item.w, item.y + item.h, withAlpha(0x28FFFFFF, alphaByte));
+                }
+                int color = (item.active || hover) ? COL_WHITE : COL_MUTED;
+                int tw = font.width(item.label);
+                g.drawString(font, item.label, item.x + (item.w - tw) / 2, item.y + 3, withAlpha(color, alphaByte), hover);
+                if (item.active) {
+                    g.fill(item.x + 2, item.y + item.h - 1, item.x + item.w - 2, item.y + item.h, withAlpha(COL_WHITE, alphaByte));
+                }
+            }
+        }
+
+        // ── Linear fill bar for Hold-to-Respawn ──
+        if (holdRespawnProgress > 0.01) {
+            int barW = (int) Math.round(width * holdRespawnProgress);
+            g.fill(0, height - 2, barW, height, COL_NOTCH_FATAL);
+        }
+
+        // ── Save toast confirmation ──
+        if (toastText != null && now < toastUntilNano) {
+            int tw = font.width(toastText);
+            g.drawString(font, toastText, width - 20 - tw, 12, COL_WHITE, true);
+        }
+
+        // Brief initial fade-in from black
         double elapsed = director.getElapsedSeconds();
         if (elapsed < FADE_IN_SECONDS) {
             double t = Mth.clamp(elapsed / FADE_IN_SECONDS, 0.0, 1.0);
-            int alpha = (int) Math.round((1.0 - t * t * (3.0 - 2.0 * t)) * 255.0);
-            if (alpha > 0) {
-                graphics.fill(0, 0, width, height, (alpha << 24));
+            int a = (int) Math.round((1.0 - t * t * (3.0 - 2.0 * t)) * 255.0);
+            if (a > 0) {
+                g.fill(0, 0, width, height, (a << 24));
             }
         }
     }
 
-    /**
-     * Draws a crisp pseudo-rounded pill (1px corner cut) using pure vanilla fills.
-     */
-    private static void fillRounded(GuiGraphics g, int x, int y, int w, int h, int color) {
-        if (w <= 2 || h <= 2) {
-            g.fill(x, y, x + w, y + h, color);
+    private void renderKillCard(GuiGraphics g, ReplaySession session) {
+        // Subtle dark pulse vignette edges
+        g.fill(0, 0, width, height, 0x24000000);
+
+        List<String> chips = new ArrayList<>();
+        if (session.getKillerDistanceMeters() >= 0.0) {
+            chips.add(String.format("DIST %.1fm", session.getKillerDistanceMeters()));
+        }
+        if (session.getKillerHealthAtDeath() >= 0.0f) {
+            chips.add(String.format("KILLER HP %.1f", session.getKillerHealthAtDeath() * 0.5f));
+        }
+        if (chips.isEmpty()) {
             return;
         }
-        g.fill(x + 1, y, x + w - 1, y + h, color);
-        g.fill(x, y + 1, x + 1, y + h - 1, color);
-        g.fill(x + w - 1, y + 1, x + w, y + h - 1, color);
-    }
 
-    private static String formatHeader(CinematicDirector director) {
-        if (director.getContext() == null) {
-            return "Replay";
+        int totalW = 0;
+        for (String c : chips) {
+            totalW += font.width(c) + 18;
         }
-        String msg = director.getContext().damageMsgId();
-        return switch (director.getContext().killerType()) {
-            case PROJECTILE -> "Eliminated by Projectile";
-            case CREEPER -> "Blown up by Creeper";
-            case CHASER -> "Killed in Combat";
-            case PLAYER -> "Defeated by Player";
-            case EXPLOSION_OTHER -> "Caught in Explosion";
-            case ENVIRONMENT -> msg != null && !msg.isEmpty() ? capitalize(msg) : "Environmental Death";
-            default -> "You Died";
-        };
+        int cx = (width - totalW) / 2;
+        int cy = height / 2 + 26;
+
+        for (String c : chips) {
+            int cw = font.width(c) + 12;
+            g.fill(cx, cy, cx + cw, cy + 16, 0xCC000000);
+            g.fill(cx, cy, cx + cw, cy + 1, COL_HAIRLINE);
+            g.fill(cx, cy + 15, cx + cw, cy + 16, COL_HAIRLINE);
+            g.drawString(font, c, cx + 6, cy + 4, COL_WHITE, true);
+            cx += cw + 6;
+        }
     }
 
-    private static String capitalize(String s) {
-        if (s.isEmpty()) return s;
-        return Character.toUpperCase(s.charAt(0)) + s.substring(1);
+    private static int withAlpha(int argb, int alpha) {
+        int baseA = (argb >>> 24) & 0xFF;
+        int outA = (baseA * alpha) / 255;
+        return (outA << 24) | (argb & 0x00FFFFFF);
+    }
+
+    private void saveClip() {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) return;
+        File saved = ReplayStorage.saveCurrentReplay(
+                mc.level,
+                ClientEvents.getReplaySession(),
+                ClientEvents.getBlockDiffTracker(),
+                ClientEvents.getAudioManager()
+        );
+        toastText = saved != null ? "SAVED // " + saved.getName() : "SAVE FAILED";
+        toastUntilNano = System.nanoTime() + 2_500_000_000L;
+    }
+
+    @Override
+    public void mouseMoved(double mouseX, double mouseY) {
+        markActive();
+        super.mouseMoved(mouseX, mouseY);
     }
 
     @Override
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
-        if (uiHidden) {
-            uiHidden = false;
+        markActive();
+        if (forceHidden) {
+            forceHidden = false;
             return true;
         }
         if (button == 0) {
-            if (mouseX >= scrubX - 6 && mouseX <= scrubX + scrubW + 6
-                    && mouseY >= scrubY - 6 && mouseY <= scrubY + 14) {
+            if (mouseX >= scrubX - 4 && mouseX <= scrubX + scrubW + 4
+                    && mouseY >= scrubY - 6 && mouseY <= scrubY + 8) {
                 draggingScrub = true;
+                ClientEvents.getReplaySession().setScrubbing(true);
                 scrubAt(mouseX);
                 return true;
             }
-            for (UiButton btn : buttons) {
-                if (btn.contains(mouseX, mouseY)) {
-                    btn.action.run();
+            for (CmdItem item : items) {
+                if (item.contains(mouseX, mouseY)) {
+                    item.action.run();
                     return true;
                 }
             }
+            // Drag anywhere on the viewport to orbit (Shift+drag to pan)
+            if (hasShiftDown()) {
+                draggingPan = true;
+            } else {
+                draggingOrbit = true;
+            }
+            ClientEvents.getDirector().enterFreeCameraIfNeeded();
+            return true;
+        }
+        if (button == 2) {
+            draggingPan = true;
+            ClientEvents.getDirector().enterFreeCameraIfNeeded();
+            return true;
+        }
+        if (button == 1) {
+            draggingOrbit = true;
+            ClientEvents.getDirector().enterFreeCameraIfNeeded();
+            return true;
         }
         return super.mouseClicked(mouseX, mouseY, button);
     }
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double dragX, double dragY) {
+        markActive();
         if (draggingScrub && button == 0) {
             scrubAt(mouseX);
+            return true;
+        }
+        if (draggingPan) {
+            ClientEvents.getDirector().panFree(dragX, dragY);
+            return true;
+        }
+        if (draggingOrbit) {
+            ClientEvents.getDirector().orbitFree(dragX * 0.45, dragY * 0.35);
             return true;
         }
         return super.mouseDragged(mouseX, mouseY, button, dragX, dragY);
@@ -438,9 +444,22 @@ public final class DeathCamScreen extends Screen {
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
         if (button == 0 && draggingScrub) {
             draggingScrub = false;
+            ClientEvents.getReplaySession().setScrubbing(false);
+            return true;
+        }
+        if (draggingOrbit || draggingPan) {
+            draggingOrbit = false;
+            draggingPan = false;
             return true;
         }
         return super.mouseReleased(mouseX, mouseY, button);
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double delta) {
+        markActive();
+        ClientEvents.getDirector().zoomFree(delta);
+        return true;
     }
 
     private void scrubAt(double mouseX) {
@@ -450,9 +469,13 @@ public final class DeathCamScreen extends Screen {
 
     @Override
     public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        markActive();
         ReplaySession session = ClientEvents.getReplaySession();
         CinematicDirector director = ClientEvents.getDirector();
 
+        if (!theaterMode && (keyCode == GLFW.GLFW_KEY_SPACE || keyCode == GLFW.GLFW_KEY_R)) {
+            holdingRespawnKey = true;
+        }
         if (keyCode == GLFW.GLFW_KEY_SPACE) {
             session.togglePaused();
             return true;
@@ -470,7 +493,7 @@ public final class DeathCamScreen extends Screen {
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_H) {
-            uiHidden = !uiHidden;
+            forceHidden = !forceHidden;
             return true;
         }
         if (keyCode == GLFW.GLFW_KEY_C) {
@@ -481,28 +504,35 @@ public final class DeathCamScreen extends Screen {
             director.nextBystander(session);
             return true;
         }
-        if (keyCode == GLFW.GLFW_KEY_S) {
+        if (keyCode == GLFW.GLFW_KEY_V) {
             session.cycleSpeedMode();
             return true;
         }
-        if (keyCode == GLFW.GLFW_KEY_ESCAPE && vanillaDeathScreen != null) {
-            ClientEvents.endReplay(true);
+        if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+            if (theaterMode) {
+                doPrimaryExit();
+            } else if (vanillaDeathScreen != null) {
+                ClientEvents.endReplay(true);
+            }
             return true;
         }
         return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
-    private void doRespawn() {
-        ClientEvents.requestRespawn();
+    @Override
+    public boolean keyReleased(int keyCode, int scanCode, int modifiers) {
+        if (keyCode == GLFW.GLFW_KEY_SPACE || keyCode == GLFW.GLFW_KEY_R) {
+            holdingRespawnKey = false;
+        }
+        return super.keyReleased(keyCode, scanCode, modifiers);
     }
 
-    private void returnToTitle() {
-        Minecraft mc = Minecraft.getInstance();
-        ClientEvents.endReplay(false);
-        if (mc.level != null) {
-            mc.level.disconnect();
+    private void doPrimaryExit() {
+        if (theaterMode) {
+            ClientEvents.endReplay(false);
+            Minecraft.getInstance().setScreen(new ReplayBrowserScreen(null));
+        } else {
+            ClientEvents.requestRespawn();
         }
-        mc.clearLevel(new net.minecraft.client.gui.screens.GenericDirtMessageScreen(Component.translatable("menu.savingLevel")));
-        mc.setScreen(new net.minecraft.client.gui.screens.TitleScreen());
     }
 }

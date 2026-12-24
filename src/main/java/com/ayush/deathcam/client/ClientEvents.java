@@ -5,14 +5,21 @@ import com.ayush.deathcam.analysis.DeathContext;
 import com.ayush.deathcam.analysis.KillerClassifier;
 import com.ayush.deathcam.config.DeathCamConfig;
 import com.ayush.deathcam.director.CinematicDirector;
+import com.ayush.deathcam.playback.ReplayAudioManager;
 import com.ayush.deathcam.playback.ReplaySession;
+import com.ayush.deathcam.record.BlockDiffTracker;
 import com.ayush.deathcam.record.DamageTracker;
 import com.ayush.deathcam.record.RollingRecorder;
+import com.ayush.deathcam.storage.ReplayStorage;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.DeathScreen;
+import net.minecraft.client.gui.screens.PauseScreen;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.GameRules;
 import net.minecraft.world.level.Level;
@@ -21,18 +28,25 @@ import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RenderGuiOverlayEvent;
 import net.minecraftforge.client.event.ScreenEvent;
 import net.minecraftforge.client.event.ViewportEvent;
+import net.minecraftforge.client.event.sound.PlaySoundEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
 /**
- * Client-only Forge event subscriber coordinating recording, death detection,
- * looping cinematic replay via DeathCamScreen, HUD hiding, and guaranteed teardown.
+ * Client-only Forge event subscriber coordinating:
+ * - Rolling entity/env recording (Phase 1 & 2)
+ * - Block-state diffing & rewind (Phase 2)
+ * - Audio capture, muting & slow-mo playback (Phase 3)
+ * - Broadcast DeathCamScreen & Kill Card (Phase 4)
+ * - .dcam Replay Library entry points (Phase 5)
  */
 @Mod.EventBusSubscriber(modid = DeathCamMod.MOD_ID, value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ClientEvents {
     private static final RollingRecorder RECORDER = new RollingRecorder();
     private static final DamageTracker DAMAGE_TRACKER = new DamageTracker();
+    private static final BlockDiffTracker BLOCK_DIFF_TRACKER = new BlockDiffTracker();
+    private static final ReplayAudioManager AUDIO_MANAGER = new ReplayAudioManager();
     private static final CinematicDirector DIRECTOR = new CinematicDirector();
     private static final ReplaySession REPLAY_SESSION = new ReplaySession();
 
@@ -51,6 +65,14 @@ public final class ClientEvents {
 
     public static DamageTracker getDamageTracker() {
         return DAMAGE_TRACKER;
+    }
+
+    public static BlockDiffTracker getBlockDiffTracker() {
+        return BLOCK_DIFF_TRACKER;
+    }
+
+    public static ReplayAudioManager getAudioManager() {
+        return AUDIO_MANAGER;
     }
 
     public static CinematicDirector getDirector() {
@@ -81,17 +103,25 @@ public final class ClientEvents {
             }
             if (lastDimension != null) {
                 lastDimension = null;
-                RECORDER.clear();
-                DAMAGE_TRACKER.clear();
+                clearAllBuffers();
             }
             return;
         }
 
         if (replayActive) {
+            // Sync block diffs & audio playback to the current replay playhead
+            double tick = REPLAY_SESSION.getReplayTick();
+            BLOCK_DIFF_TRACKER.syncToTick(level, tick, !REPLAY_SESSION.isScrubbing());
+            AUDIO_MANAGER.syncToTick(
+                    tick,
+                    REPLAY_SESSION.getCurrentSpeed(),
+                    REPLAY_SESSION.isPaused() || REPLAY_SESSION.isFreezeFrameActive(),
+                    REPLAY_SESSION.isScrubbing(),
+                    REPLAY_SESSION.getEndTick()
+            );
             return;
         }
 
-        // Safety net: never let DeathCamScreen linger once replay ends or player is alive again
         if (mc.screen instanceof DeathCamScreen) {
             mc.setScreen(null);
             mc.mouseHandler.grabMouse();
@@ -104,8 +134,7 @@ public final class ClientEvents {
         ResourceKey<Level> dim = level.dimension();
         if (lastDimension == null || !lastDimension.equals(dim)) {
             if (lastDimension != null) {
-                RECORDER.clear();
-                DAMAGE_TRACKER.clear();
+                clearAllBuffers();
             }
             lastDimension = dim;
         }
@@ -118,15 +147,35 @@ public final class ClientEvents {
     }
 
     @SubscribeEvent
+    public static void onPlaySound(PlaySoundEvent event) {
+        if (!DeathCamConfig.ENABLED.get()) {
+            return;
+        }
+        AUDIO_MANAGER.onPlaySound(event, replayActive);
+    }
+
+    @SubscribeEvent
+    public static void onScreenInitPost(ScreenEvent.Init.Post event) {
+        Screen screen = event.getScreen();
+        if (screen instanceof TitleScreen || screen instanceof PauseScreen) {
+            // Small, unobtrusive Replays button in top-left corner
+            Button btn = Button.builder(Component.literal("Replays"), b ->
+                    Minecraft.getInstance().setScreen(new ReplayBrowserScreen(screen)))
+                    .bounds(8, 8, 56, 18)
+                    .build();
+            event.addListener(btn);
+        }
+    }
+
+    @SubscribeEvent
     public static void onScreenOpening(ScreenEvent.Opening event) {
         if (reopeningDeathScreen || replayActive) {
             return;
         }
-        if (!(event.getNewScreen() instanceof DeathScreen)) {
+        if (!(event.getNewScreen() instanceof DeathScreen deathScreen)) {
             return;
         }
         if (System.currentTimeMillis() < respawningUntilMillis) {
-            // Suppress duplicate DeathScreen packets briefly while respawning so we never flash black
             event.setCanceled(true);
             return;
         }
@@ -149,23 +198,47 @@ public final class ClientEvents {
 
         try {
             DeathContext ctx = KillerClassifier.classify(level, player, DAMAGE_TRACKER, RECORDER);
+            String msg = deathScreen.getTitle() != null ? deathScreen.getTitle().getString() : "";
             DeathCamMod.LOGGER.info(
                     "[DeathCam] Death detected: killerType={} msgId={} causeId={} directId={} deathTick={} shotStartTick={}",
                     ctx.killerType(), ctx.damageMsgId(), ctx.killerEntityId(),
                     ctx.directEntityId(), ctx.deathTick(), ctx.shotStartTick()
             );
 
-            heldDeathScreen = event.getNewScreen();
-            REPLAY_SESSION.start(ctx, RECORDER, player);
+            heldDeathScreen = deathScreen;
+            REPLAY_SESSION.start(ctx, RECORDER, DAMAGE_TRACKER, player, msg);
+            BLOCK_DIFF_TRACKER.enterReplay(level, REPLAY_SESSION.getStartTick());
+            AUDIO_MANAGER.enterReplay(REPLAY_SESSION.getStartTick());
             DIRECTOR.start(ctx, REPLAY_SESSION);
             replayActive = true;
 
-            // Swap the giant vanilla "You Died!" screen for our sleek, non-obstructive DeathCamScreen
-            event.setNewScreen(new DeathCamScreen(heldDeathScreen));
+            if (DeathCamConfig.AUTO_SAVE_REPLAYS.get()) {
+                ReplayStorage.saveCurrentReplay(level, REPLAY_SESSION, BLOCK_DIFF_TRACKER, AUDIO_MANAGER);
+            }
+
+            event.setNewScreen(new DeathCamScreen(heldDeathScreen, false));
         } catch (Throwable t) {
             DeathCamMod.LOGGER.error("[DeathCam] Failed to start replay; falling back to vanilla DeathScreen", t);
             endReplay(false);
         }
+    }
+
+    public static void startTheaterReplay(ReplayStorage.LoadedReplay loaded) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null) {
+            return;
+        }
+        heldDeathScreen = null;
+        REPLAY_SESSION.startOffline(
+                loaded.context(),
+                loaded.ticks(),
+                loaded.meta().deathMessage(),
+                loaded.playerEntityId()
+        );
+        AUDIO_MANAGER.loadFrozenSounds(loaded.sounds(), REPLAY_SESSION.getStartTick());
+        DIRECTOR.start(loaded.context(), REPLAY_SESSION);
+        replayActive = true;
+        mc.setScreen(new DeathCamScreen(null, true));
     }
 
     @SubscribeEvent
@@ -174,7 +247,12 @@ public final class ClientEvents {
             return;
         }
         if (DIRECTOR.getCameraRig().isInitialized()) {
-            event.setRoll(DIRECTOR.getCameraRig().getRoll());
+            float roll = DIRECTOR.getCameraRig().getRoll();
+            // Subtle ±3° Dutch tilt during the impact freeze-frame Kill Card
+            if (REPLAY_SESSION.isFreezeFrameActive()) {
+                roll += 3.0f;
+            }
+            event.setRoll(roll);
         }
     }
 
@@ -196,7 +274,6 @@ public final class ClientEvents {
     }
 
     public static void requestRespawn() {
-        // Guard against duplicate DeathScreen packets causing a black fade-in during respawn
         respawningUntilMillis = System.currentTimeMillis() + 3000L;
         endReplay(false);
         Minecraft mc = Minecraft.getInstance();
@@ -216,6 +293,8 @@ public final class ClientEvents {
         Screen screenToOpen = heldDeathScreen;
         try {
             Minecraft mc = Minecraft.getInstance();
+            AUDIO_MANAGER.exitReplay();
+            BLOCK_DIFF_TRACKER.exitReplay(mc.level);
             REPLAY_SESSION.stop(mc.level);
             DIRECTOR.stop();
             heldDeathScreen = null;
@@ -237,21 +316,26 @@ public final class ClientEvents {
         }
     }
 
+    private static void clearAllBuffers() {
+        RECORDER.clear();
+        DAMAGE_TRACKER.clear();
+        BLOCK_DIFF_TRACKER.clear();
+        AUDIO_MANAGER.clear();
+    }
+
     @SubscribeEvent
     public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
         respawningUntilMillis = 0L;
         endReplay(false);
         lastDimension = null;
-        RECORDER.clear();
-        DAMAGE_TRACKER.clear();
+        clearAllBuffers();
     }
 
     @SubscribeEvent
     public static void onPlayerClone(ClientPlayerNetworkEvent.Clone event) {
         respawningUntilMillis = 0L;
         endReplay(false);
-        RECORDER.clear();
-        DAMAGE_TRACKER.clear();
+        clearAllBuffers();
         Minecraft mc = Minecraft.getInstance();
         mc.tell(() -> {
             if (mc.screen instanceof DeathCamScreen) {

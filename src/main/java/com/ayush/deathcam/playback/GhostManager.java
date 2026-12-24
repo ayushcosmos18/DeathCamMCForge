@@ -12,12 +12,16 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.player.RemotePlayer;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.syncher.SynchedEntityData;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
 import java.util.List;
@@ -25,17 +29,11 @@ import java.util.UUID;
 
 /**
  * Manages client-only ghost entities inside the live ClientLevel during replay.
- * Ghosts use negative IDs, fresh UUIDs, no physics/gravity/sound, and are always
- * removed in a finally-safe clear() path.
+ * Uses exact sub-tick interpolation, double-interpolation prevention, consistent
+ * player skin preservation (never random Steve/Alex), and contextual death animations.
  */
 public final class GhostManager {
     private static final int FIRST_GHOST_ID = -900001;
-
-    private final Int2ObjectOpenHashMap<Entity> ghostsBySourceId = new Int2ObjectOpenHashMap<>();
-    private final IntOpenHashSet hiddenLiveIds = new IntOpenHashSet();
-    private final IntOpenHashSet failedSourceIds = new IntOpenHashSet();
-    private int nextGhostId = FIRST_GHOST_ID;
-    private boolean deathBurstSpawned = false;
 
     public enum DeathStyle {
         GROUND,
@@ -43,13 +41,74 @@ public final class GhostManager {
         FALL
     }
 
+    /**
+     * Player ghost subclass that locks its skin/cape/model directly to the captured
+     * local player textures instead of falling back to a random UUID parity default.
+     */
+    private static final class PlayerGhostEntity extends RemotePlayer {
+        private final ResourceLocation skinTexture;
+        private final @Nullable ResourceLocation cloakTexture;
+        private final String modelName;
+        private final boolean skinLoaded;
+        private final boolean capeLoaded;
+
+        PlayerGhostEntity(
+                ClientLevel level,
+                GameProfile profile,
+                ResourceLocation skinTexture,
+                @Nullable ResourceLocation cloakTexture,
+                String modelName,
+                boolean skinLoaded,
+                boolean capeLoaded
+        ) {
+            super(level, profile);
+            this.skinTexture = skinTexture;
+            this.cloakTexture = cloakTexture;
+            this.modelName = modelName;
+            this.skinLoaded = skinLoaded;
+            this.capeLoaded = capeLoaded;
+        }
+
+        @Override
+        public boolean isSkinLoaded() {
+            return skinLoaded || skinTexture != null;
+        }
+
+        @Override
+        public ResourceLocation getSkinTextureLocation() {
+            return skinTexture != null ? skinTexture : super.getSkinTextureLocation();
+        }
+
+        @Override
+        public boolean isCapeLoaded() {
+            return capeLoaded;
+        }
+
+        @Override
+        @Nullable
+        public ResourceLocation getCloakTextureLocation() {
+            return cloakTexture;
+        }
+
+        @Override
+        public String getModelName() {
+            return modelName != null ? modelName : super.getModelName();
+        }
+    }
+
+    private final Int2ObjectOpenHashMap<Entity> ghostsBySourceId = new Int2ObjectOpenHashMap<>();
+    private final IntOpenHashSet hiddenLiveIds = new IntOpenHashSet();
+    private final IntOpenHashSet failedSourceIds = new IntOpenHashSet();
+    private int nextGhostId = FIRST_GHOST_ID;
+    private boolean deathBurstSpawned = false;
+
     public boolean isLiveEntityHidden(int entityId) {
         return hiddenLiveIds.contains(entityId);
     }
 
     public void updateGhosts(
             ClientLevel level,
-            LocalPlayer localPlayer,
+            @Nullable LocalPlayer localPlayer,
             List<TickSnapshot> timeline,
             double replayTick,
             double endTick,
@@ -60,7 +119,6 @@ public final class GhostManager {
             return;
         }
 
-        // Locate bracketing snapshots [prev, next] around replayTick
         TickSnapshot prev = timeline.get(0);
         TickSnapshot next = prev;
         for (int i = 0; i < timeline.size(); i++) {
@@ -82,7 +140,22 @@ public final class GhostManager {
                 ? (float) Mth.clamp((replayTick - prev.gameTick()) / span, 0.0, 1.0)
                 : 0.0f;
 
-        // First-time ghost spawning + synched data / equipment replay up to current replayTick
+        // Precompute player position at current tick so projectiles hitting the player hide cleanly
+        Vec3 playerCenter = null;
+        for (int sid : targetSourceIds) {
+            EntityFrame pf = prev.findById(sid);
+            if (pf != null && pf.isLocalPlayer()) {
+                EntityFrame nf = next.findById(sid);
+                EntityFrame pTarget = nf != null ? nf : pf;
+                playerCenter = new Vec3(
+                        Mth.lerp(alpha, pf.x(), pTarget.x()),
+                        Mth.lerp(alpha, pf.y(), pTarget.y()) + 1.0,
+                        Mth.lerp(alpha, pf.z(), pTarget.z())
+                );
+                break;
+            }
+        }
+
         for (int sourceId : targetSourceIds) {
             if (failedSourceIds.contains(sourceId)) {
                 continue;
@@ -90,6 +163,11 @@ public final class GhostManager {
             EntityFrame prevFrame = prev.findById(sourceId);
             EntityFrame nextFrame = next.findById(sourceId);
             if (prevFrame == null && nextFrame == null) {
+                // Hide ghosts not alive at this tick (e.g. killed mobs or arrows that hit & vanished)
+                Entity existing = ghostsBySourceId.get(sourceId);
+                if (existing != null) {
+                    existing.setInvisible(true);
+                }
                 continue;
             }
             EntityFrame base = prevFrame != null ? prevFrame : nextFrame;
@@ -104,15 +182,20 @@ public final class GhostManager {
                 }
                 ghostsBySourceId.put(sourceId, ghost);
                 hiddenLiveIds.add(sourceId);
-                // Apply initial recorded synched data and equipment up to current snapshot
                 applyCumulativeState(ghost, timeline, sourceId, replayTick);
             } else {
-                // Apply any new data/equipment changes on the current frame
+                // Always apply the most recent equipment at or before replayTick so scrubbing/looping never drops weapons
+                applyLatestEquipment(ghost, timeline, sourceId, replayTick);
                 applyFrameDeltas(ghost, prevFrame);
+                if (nextFrame != prevFrame) {
+                    applyFrameDeltas(ghost, nextFrame);
+                }
             }
 
             if (base.isLocalPlayer()) {
                 applyContextualPlayerDeathAnimation(level, ghost, base, target, alpha, replayTick, endTick, deathStyle);
+            } else if (base.isProjectile()) {
+                applyProjectileTransform(ghost, base, target, alpha, replayTick, endTick, playerCenter);
             } else {
                 applyInterpolatedTransform(ghost, base, target, alpha);
             }
@@ -120,22 +203,58 @@ public final class GhostManager {
     }
 
     @Nullable
-    private Entity spawnGhost(ClientLevel level, LocalPlayer localPlayer, EntityFrame frame) {
+    private Entity spawnGhost(ClientLevel level, @Nullable LocalPlayer localPlayer, EntityFrame frame) {
         try {
             int ghostId = nextGhostId--;
             Entity ghost;
 
-            if (frame.isLocalPlayer()) {
-                GameProfile original = localPlayer.getGameProfile();
-                GameProfile ghostProfile = new GameProfile(UUID.randomUUID(), original.getName());
-                ghostProfile.getProperties().putAll(original.getProperties());
-                RemotePlayer playerGhost = new RemotePlayer(level, ghostProfile);
-                playerGhost.setId(ghostId);
-                playerGhost.setHealth(playerGhost.getMaxHealth());
-                playerGhost.deathTime = 0;
-                level.addPlayer(ghostId, playerGhost);
-                ghost = playerGhost;
-                DeathCamMod.LOGGER.info("[DeathCam] Spawned player ghost id={} at ({}, {}, {})", ghostId, frame.x(), frame.y(), frame.z());
+            if (frame.type() == EntityType.PLAYER) {
+                // Find the matching live player (local player OR any remote friend/PvP opponent) to preserve exact skin/cape/model
+                net.minecraft.client.player.AbstractClientPlayer sourcePlayer = null;
+                if (frame.isLocalPlayer() && localPlayer != null) {
+                    sourcePlayer = localPlayer;
+                } else {
+                    for (net.minecraft.client.player.AbstractClientPlayer p : level.players()) {
+                        if (p.getUUID().equals(frame.uuid())) {
+                            sourcePlayer = p;
+                            break;
+                        }
+                    }
+                }
+
+                if (sourcePlayer != null) {
+                    GameProfile original = sourcePlayer.getGameProfile();
+                    GameProfile ghostProfile = new GameProfile(UUID.randomUUID(), original.getName());
+                    ghostProfile.getProperties().putAll(original.getProperties());
+                    PlayerGhostEntity playerGhost = new PlayerGhostEntity(
+                            level,
+                            ghostProfile,
+                            sourcePlayer.getSkinTextureLocation(),
+                            sourcePlayer.getCloakTextureLocation(),
+                            sourcePlayer.getModelName(),
+                            sourcePlayer.isSkinLoaded(),
+                            sourcePlayer.isCapeLoaded()
+                    );
+                    playerGhost.setId(ghostId);
+                    playerGhost.setHealth(playerGhost.getMaxHealth());
+                    playerGhost.deathTime = 0;
+                    level.addPlayer(ghostId, playerGhost);
+                    ghost = playerGhost;
+                    DeathCamMod.LOGGER.info(
+                            "[DeathCam] Spawned player ghost id={} name={} model={} local={} at ({}, {}, {})",
+                            ghostId, original.getName(), sourcePlayer.getModelName(), frame.isLocalPlayer(),
+                            frame.x(), frame.y(), frame.z()
+                    );
+                } else {
+                    // Fallback when remote player disconnected or in offline theater playback
+                    GameProfile ghostProfile = new GameProfile(frame.uuid(), "Player");
+                    RemotePlayer playerGhost = new RemotePlayer(level, ghostProfile);
+                    playerGhost.setId(ghostId);
+                    playerGhost.setHealth(playerGhost.getMaxHealth());
+                    playerGhost.deathTime = 0;
+                    level.addPlayer(ghostId, playerGhost);
+                    ghost = playerGhost;
+                }
             } else {
                 EntityType<?> type = frame.type();
                 Entity created = type.create(level);
@@ -154,7 +273,6 @@ public final class GhostManager {
             ghost.setSilent(true);
             ghost.setNoGravity(true);
             ghost.setInvulnerable(true);
-            ghost.setInvisible(false);
             ghost.noPhysics = true;
             ghost.setPos(frame.x(), frame.y(), frame.z());
             ghost.setYRot(frame.yRot());
@@ -170,6 +288,34 @@ public final class GhostManager {
         } catch (Throwable t) {
             DeathCamMod.LOGGER.warn("[DeathCam] Skipping ghost for entityType={}: {}", frame.type(), t.toString());
             return null;
+        }
+    }
+
+    private void applyLatestEquipment(Entity ghost, List<TickSnapshot> timeline, int sourceId, double upToTick) {
+        if (!(ghost instanceof LivingEntity living)) {
+            return;
+        }
+        EquipmentSnapshot latest = null;
+        for (TickSnapshot snap : timeline) {
+            if (snap.gameTick() > upToTick) {
+                break;
+            }
+            EntityFrame f = snap.findById(sourceId);
+            if (f != null && f.equipment() != null) {
+                latest = f.equipment();
+            }
+        }
+        if (latest != null) {
+            for (var slot : EquipmentSnapshot.SLOTS) {
+                try {
+                    var stack = latest.get(slot);
+                    var current = living.getItemBySlot(slot);
+                    if (!net.minecraft.world.item.ItemStack.matches(current, stack)) {
+                        living.setItemSlot(slot, stack.isEmpty() ? net.minecraft.world.item.ItemStack.EMPTY : stack.copy());
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
@@ -199,43 +345,48 @@ public final class GhostManager {
             try {
                 ghost.getEntityData().assignValues(changes);
             } catch (Throwable ignored) {
-                // Keep ghost alive even if a modded/unusual data accessor rejects assignment
             }
         }
         EquipmentSnapshot equip = frame.equipment();
         if (equip != null && ghost instanceof LivingEntity living) {
             for (var slot : EquipmentSnapshot.SLOTS) {
-                living.setItemSlot(slot, equip.get(slot));
+                try {
+                    var stack = equip.get(slot);
+                    living.setItemSlot(slot, stack.isEmpty() ? stack : stack.copy());
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
 
     private void applyInterpolatedTransform(Entity ghost, EntityFrame a, EntityFrame b, float alpha) {
-        double x = Mth.lerp(alpha, a.x(), b.x());
-        double y = Mth.lerp(alpha, a.y(), b.y());
-        double z = Mth.lerp(alpha, a.z(), b.z());
+        double ix = Mth.lerp(alpha, a.x(), b.x());
+        double iy = Mth.lerp(alpha, a.y(), b.y());
+        double iz = Mth.lerp(alpha, a.z(), b.z());
 
-        float yRot = Mth.rotLerp(alpha, a.yRot(), b.yRot());
-        float xRot = Mth.lerp(alpha, a.xRot(), b.xRot());
-        float headYRot = Mth.rotLerp(alpha, a.headYRot(), b.headYRot());
-        float bodyYRot = Mth.rotLerp(alpha, a.bodyYRot(), b.bodyYRot());
+        float iyRot = Mth.rotLerp(alpha, a.yRot(), b.yRot());
+        float ixRot = Mth.rotLerp(alpha, a.xRot(), b.xRot());
+        float iyHead = Mth.rotLerp(alpha, a.headYRot(), b.headYRot());
+        float iyBody = Mth.rotLerp(alpha, a.bodyYRot(), b.bodyYRot());
 
-        ghost.xo = x;
-        ghost.yo = y;
-        ghost.zo = z;
-        ghost.xOld = x;
-        ghost.yOld = y;
-        ghost.zOld = z;
-        // setPos updates both raw position AND bounding box so frustum culling works properly
-        ghost.setPos(x, y, z);
+        // Prevent double-interpolation: assign exact interpolated values to BOTH current and previous (O) fields
+        ghost.setPos(ix, iy, iz);
+        ghost.xo = ix;
+        ghost.yo = iy;
+        ghost.zo = iz;
+        ghost.xOld = ix;
+        ghost.yOld = iy;
+        ghost.zOld = iz;
 
-        ghost.yRotO = yRot;
-        ghost.xRotO = xRot;
-        ghost.setYRot(yRot);
-        ghost.setXRot(xRot);
+        ghost.setYRot(iyRot);
+        ghost.yRotO = iyRot;
+        ghost.setXRot(ixRot);
+        ghost.xRotO = ixRot;
 
         ghost.setPose(a.pose());
-        ghost.setInvisible(false);
+        ghost.setSprinting(a.isSprinting());
+        ghost.setShiftKeyDown(a.isCrouching());
+        ghost.setInvisible(a.isInvisible());
         ghost.setRemainingFireTicks(a.isOnFire() ? 2 : 0);
 
         if (ghost instanceof LivingEntity living) {
@@ -243,21 +394,110 @@ public final class GhostManager {
             if (living.getHealth() <= 0.0f) {
                 living.setHealth(living.getMaxHealth());
             }
-            living.yHeadRotO = headYRot;
-            living.yHeadRot = headYRot;
-            living.setYHeadRot(headYRot);
-            living.yBodyRotO = bodyYRot;
-            living.yBodyRot = bodyYRot;
-            living.setYBodyRot(bodyYRot);
+            living.yHeadRot = iyHead;
+            living.yHeadRotO = iyHead;
+            living.yBodyRot = iyBody;
+            living.yBodyRotO = iyBody;
 
-            float swing = Mth.lerp(alpha, a.swing(), b.swing());
+            // Handle swing animation cleanly without backward lerp on cycle wrap
+            float swing;
+            if (b.swing() < a.swing() && b.swing() > 0.0f) {
+                swing = b.swing();
+            } else if (b.swing() < a.swing()) {
+                swing = a.swing() * (1.0f - alpha);
+            } else {
+                swing = Mth.lerp(alpha, a.swing(), b.swing());
+            }
+            living.swinging = swing > 0.01f;
             living.oAttackAnim = swing;
             living.attackAnim = swing;
             living.hurtTime = a.hurtTime();
 
-            float limbSpeed = Mth.lerp(alpha, a.limbSpeed(), b.limbSpeed());
-            living.walkAnimation.setSpeed(limbSpeed);
+            float walkSpeed = Mth.lerp(alpha, a.limbSpeed(), b.limbSpeed());
+            living.walkAnimation.setSpeed(walkSpeed);
+
+            // Reproduce bow draw, shield block, eating, and mob aggression pose (check both hands!)
+            boolean drawing = a.useItemTicks() > 0 || b.useItemTicks() > 0;
+            if (drawing) {
+                if (!living.isUsingItem()) {
+                    InteractionHand hand = !living.getMainHandItem().isEmpty()
+                            ? InteractionHand.MAIN_HAND
+                            : InteractionHand.OFF_HAND;
+                    if (!living.getItemInHand(hand).isEmpty()) {
+                        living.startUsingItem(hand);
+                    }
+                }
+            } else if (living.isUsingItem()) {
+                living.stopUsingItem();
+            }
+            if (living instanceof Mob mob) {
+                mob.setAggressive(drawing || swing > 0.01f || !mob.getMainHandItem().isEmpty());
+            }
+
+            // Prevent arrows/stingers from appearing stuck in the player before the fatal hit
+            if (a.isLocalPlayer()) {
+                living.setArrowCount(0);
+                living.setStingerCount(0);
+            }
         }
+    }
+
+    /**
+     * Smoothly drives projectile ghosts: hides arrows on contact with the player (preventing
+     * mid-air floating arrows on impact) and embeds stopped/missed arrows into the ground/wall.
+     */
+    private void applyProjectileTransform(
+            Entity ghost,
+            EntityFrame a,
+            EntityFrame b,
+            float alpha,
+            double replayTick,
+            double endTick,
+            @Nullable Vec3 playerCenter
+    ) {
+        double ix = Mth.lerp(alpha, a.x(), b.x());
+        double iy = Mth.lerp(alpha, a.y(), b.y());
+        double iz = Mth.lerp(alpha, a.z(), b.z());
+        float iyRot = Mth.rotLerp(alpha, a.yRot(), b.yRot());
+        float ixRot = Mth.rotLerp(alpha, a.xRot(), b.xRot());
+
+        // Hide flying arrow right as it hits the player's hitbox so it never hovers next to them
+        if (playerCenter != null) {
+            double dx = ix - playerCenter.x;
+            double dy = iy - playerCenter.y;
+            double dz = iz - playerCenter.z;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < 1.35 * 1.35 && (endTick - replayTick <= 6.0)) {
+                ghost.setInvisible(true);
+                return;
+            }
+        }
+
+        double speedSq = b.vx() * b.vx() + b.vy() * b.vy() + b.vz() * b.vz();
+        // If arrow has stopped flying (embedded in ground/wall), nudge slightly along facing so it sticks cleanly
+        if (speedSq < 0.0025) {
+            double yawRad = Math.toRadians(iyRot);
+            double pitchRad = Math.toRadians(ixRot);
+            double fx = -Math.sin(yawRad) * Math.cos(pitchRad);
+            double fy = -Math.sin(pitchRad);
+            double fz = Math.cos(yawRad) * Math.cos(pitchRad);
+            ix += fx * 0.14;
+            iy += fy * 0.14;
+            iz += fz * 0.14;
+        }
+
+        ghost.setPos(ix, iy, iz);
+        ghost.xo = ix;
+        ghost.yo = iy;
+        ghost.zo = iz;
+        ghost.xOld = ix;
+        ghost.yOld = iy;
+        ghost.zOld = iz;
+        ghost.setYRot(iyRot);
+        ghost.yRotO = iyRot;
+        ghost.setXRot(ixRot);
+        ghost.xRotO = ixRot;
+        ghost.setInvisible(false);
     }
 
     private void applyContextualPlayerDeathAnimation(
@@ -280,59 +520,60 @@ public final class GhostManager {
             return;
         }
 
-        double x = Mth.lerp(alpha, a.x(), b.x());
-        double y = Mth.lerp(alpha, a.y(), b.y());
-        double z = Mth.lerp(alpha, a.z(), b.z());
-        float yRot = Mth.rotLerp(alpha, a.yRot(), b.yRot());
-        float xRot = Mth.lerp(alpha, a.xRot(), b.xRot());
-        float headYRot = Mth.rotLerp(alpha, a.headYRot(), b.headYRot());
-        float bodyYRot = Mth.rotLerp(alpha, a.bodyYRot(), b.bodyYRot());
+        double ix = Mth.lerp(alpha, a.x(), b.x());
+        double iy = Mth.lerp(alpha, a.y(), b.y());
+        double iz = Mth.lerp(alpha, a.z(), b.z());
+        float iyRot = Mth.rotLerp(alpha, a.yRot(), b.yRot());
+        float ixRot = Mth.rotLerp(alpha, a.xRot(), b.xRot());
+        float iyHead = Mth.rotLerp(alpha, a.headYRot(), b.headYRot());
+        float iyBody = Mth.rotLerp(alpha, a.bodyYRot(), b.bodyYRot());
 
         if (style == DeathStyle.WATER) {
-            // Gentle upward float + slow drift wobble in water
-            y += progress * 0.55 + Math.sin(progress * Math.PI * 2.5) * 0.06;
-            x += Math.sin(progress * Math.PI) * 0.12;
+            iy += progress * 0.55 + Math.sin(progress * Math.PI * 2.5) * 0.06;
+            ix += Math.sin(progress * Math.PI) * 0.12;
             ghost.setPose(Pose.SWIMMING);
         } else if (style == DeathStyle.FALL) {
-            // Hard splat flat pose with quick decaying impact bounce
             double bounce = Math.abs(Math.sin(progress * Math.PI * 2.2)) * Math.exp(-progress * 3.5) * 0.45;
-            y += bounce;
+            iy += bounce;
             ghost.setPose(Pose.SWIMMING);
         } else {
-            // Ground / combat death: dramatic collapse & tilt
             ghost.setPose(progress > 0.35f ? Pose.SLEEPING : a.pose());
         }
 
-        ghost.xo = x;
-        ghost.yo = y;
-        ghost.zo = z;
-        ghost.xOld = x;
-        ghost.yOld = y;
-        ghost.zOld = z;
-        ghost.setPos(x, y, z);
+        ghost.setPos(ix, iy, iz);
+        ghost.xo = ix;
+        ghost.yo = iy;
+        ghost.zo = iz;
+        ghost.xOld = ix;
+        ghost.yOld = iy;
+        ghost.zOld = iz;
 
-        ghost.yRotO = yRot;
-        ghost.xRotO = xRot;
-        ghost.setYRot(yRot);
-        ghost.setXRot(xRot);
+        ghost.setYRot(iyRot);
+        ghost.yRotO = iyRot;
+        ghost.setXRot(ixRot);
+        ghost.xRotO = ixRot;
         ghost.setInvisible(false);
 
         if (ghost instanceof LivingEntity living) {
             living.deathTime = (int) Math.round(progress * 18.0f);
             living.hurtTime = progress < 0.7f ? 6 : 0;
-            living.yHeadRotO = headYRot;
-            living.yHeadRot = headYRot;
-            living.setYHeadRot(headYRot);
-            living.yBodyRotO = bodyYRot;
-            living.yBodyRot = bodyYRot;
-            living.setYBodyRot(bodyYRot);
+            living.yHeadRot = iyHead;
+            living.yHeadRotO = iyHead;
+            living.yBodyRot = iyBody;
+            living.yBodyRotO = iyBody;
             living.walkAnimation.setSpeed(0.0f);
+            // Show stuck arrow in player ghost right at impact
+            if (progress < 0.05f) {
+                living.setArrowCount(0);
+                living.setStingerCount(0);
+            } else {
+                living.setArrowCount(1);
+            }
         }
 
-        // One-shot outward "disassembly" particle burst right at the impact moment
         if (!deathBurstSpawned && progress >= 0.12f) {
             deathBurstSpawned = true;
-            spawnDeathBurst(level, x, y + 0.85, z, style);
+            spawnDeathBurst(level, ix, iy + 0.85, iz, style);
         }
     }
 

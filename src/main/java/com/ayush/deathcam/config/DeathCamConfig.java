@@ -49,6 +49,14 @@ public final class DeathCamConfig {
             .comment("Enable verbose debug logging for DeathCam.")
             .define("debugLogging", false);
 
+    public static final ForgeConfigSpec.BooleanValue AUTO_SAVE_REPLAYS = BUILDER
+            .comment("Automatically save every death replay as a .dcam file.")
+            .define("autoSaveReplays", false);
+
+    public static final ForgeConfigSpec.IntValue MAX_SAVED_REPLAYS = BUILDER
+            .comment("Maximum number of auto-saved .dcam replay files to keep.")
+            .defineInRange("maxSavedReplays", 20, 1, 200);
+
     public static final ForgeConfigSpec SPEC = BUILDER.build();
 
     private DeathCamConfig() {

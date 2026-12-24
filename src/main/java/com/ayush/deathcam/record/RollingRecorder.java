@@ -85,7 +85,16 @@ public final class RollingRecorder {
         }
 
         EntityFrame[] framesArray = scratchFrames.toArray(new EntityFrame[0]);
-        TickSnapshot snapshot = new TickSnapshot(gameTick, startNano, framesArray, snapshotBytes);
+        TickSnapshot snapshot = new TickSnapshot(
+                gameTick,
+                level.getDayTime(),
+                level.getRainLevel(1.0f),
+                level.getThunderLevel(1.0f),
+                level.getSkyDarken(),
+                startNano,
+                framesArray,
+                snapshotBytes
+        );
         snapshots.addLast(snapshot);
         estimatedTotalBytes += snapshotBytes;
 
@@ -132,6 +141,8 @@ public final class RollingRecorder {
         float limbSpeed = 0.0f;
         float swing = 0.0f;
         int hurtTime = 0;
+        int useItemTicks = 0;
+        float health = 0.0f;
         EquipmentSnapshot equipmentChange = null;
 
         if (isLiving) {
@@ -140,8 +151,12 @@ public final class RollingRecorder {
             bodyYRot = living.yBodyRot;
             limbPos = living.walkAnimation.position();
             limbSpeed = living.walkAnimation.speed();
-            swing = living.attackAnim;
+            swing = Math.max(living.attackAnim, living.swinging ? Math.max(0.15f, living.oAttackAnim) : living.oAttackAnim);
             hurtTime = living.hurtTime;
+            useItemTicks = living.isUsingItem()
+                    ? Math.max(1, living.getUseItemRemainingTicks())
+                    : living.getUseItemRemainingTicks();
+            health = living.getHealth();
 
             EquipmentSnapshot prevEquip = lastEquipmentByEntity.get(id);
             if (prevEquip == null || !prevEquip.matchesEntity(living)) {
@@ -155,6 +170,9 @@ public final class RollingRecorder {
         if (isLiving) flags |= EntityFrame.FLAG_LIVING;
         if (isProjectile) flags |= EntityFrame.FLAG_PROJECTILE;
         if (isLocal) flags |= EntityFrame.FLAG_LOCAL_PLAYER;
+        if (entity.isSprinting()) flags |= EntityFrame.FLAG_SPRINTING;
+        if (entity.isCrouching()) flags |= EntityFrame.FLAG_CROUCHING;
+        if (entity.isInvisible()) flags |= EntityFrame.FLAG_INVISIBLE;
 
         List<SynchedEntityData.DataValue<?>> dataChanges = diffSynchedData(id, entity);
 
@@ -180,6 +198,8 @@ public final class RollingRecorder {
                 limbSpeed,
                 swing,
                 hurtTime,
+                useItemTicks,
+                health,
                 flags,
                 dataChanges,
                 equipmentChange

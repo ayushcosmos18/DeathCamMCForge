@@ -6,8 +6,10 @@
   "refmap": "deathcam.refmap.json",
   "client": [
     "CameraMixin",
+    "ClientLevelDataMixin",
     "ClientPacketListenerMixin",
-    "EntityRenderDispatcherMixin"
+    "EntityRenderDispatcherMixin",
+    "LevelEnvMixin"
   ],
   "injectors": {
     "defaultRequire": 1

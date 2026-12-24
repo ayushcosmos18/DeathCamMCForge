@@ -1,6 +1,7 @@
 package com.ayush.deathcam.playback;
 
 import com.ayush.deathcam.analysis.DeathContext;
+import com.ayush.deathcam.record.DamageTracker;
 import com.ayush.deathcam.record.EntityFrame;
 import com.ayush.deathcam.record.RollingRecorder;
 import com.ayush.deathcam.record.TickSnapshot;
@@ -15,38 +16,93 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Owns the frozen recorded timeline, current fractional replayTick, and GhostManager
- * for a single DeathCam replay session.
+ * Owns the frozen recorded timeline, interpolated environment state (weather/time),
+ * damage-event markers, Kill Card telemetry, fractional replayTick, and GhostManager.
  */
 public final class ReplaySession {
     private static final double CONTEXT_GHOST_RADIUS_SQ = 20.0 * 20.0;
+    private static final double FREEZE_FRAME_DURATION_SEC = 0.6;
 
     private final GhostManager ghostManager = new GhostManager();
     private final List<TickSnapshot> timeline = new ArrayList<>();
+    private final List<DamageTracker.DamageRecord> damageMarkers = new ArrayList<>();
     private final IntOpenHashSet ghostedSourceIds = new IntOpenHashSet();
 
     private DeathContext context;
     private GhostManager.DeathStyle deathStyle = GhostManager.DeathStyle.GROUND;
     private int localPlayerId = -1;
+    private String deathMessageText = "";
     private double startTick = 0.0;
     private double endTick = 0.0;
     private double replayTick = 0.0;
     private double currentSpeed = 1.0;
     private boolean paused = false;
-    private Double manualSpeedOverride = null; // null = auto curve from shot
+    private boolean scrubbing = false;
+    private Double manualSpeedOverride = null;
     private boolean active = false;
 
-    public void start(DeathContext context, RollingRecorder recorder, LocalPlayer localPlayer) {
+    // Kill Card freeze-frame state
+    private boolean freezeFrameActive = false;
+    private boolean freezeFrameTriggered = false;
+    private double freezeFrameRemaining = 0.0;
+
+    // Telemetry cached for Kill Card
+    private double killerDistanceMeters = -1.0;
+    private float killerHealthAtDeath = -1.0f;
+
+    public void start(
+            DeathContext context,
+            RollingRecorder recorder,
+            DamageTracker damageTracker,
+            LocalPlayer localPlayer,
+            String deathMessage
+    ) {
         this.timeline.clear();
+        this.damageMarkers.clear();
         this.ghostedSourceIds.clear();
         this.context = context;
         this.localPlayerId = localPlayer.getId();
+        this.deathMessageText = deathMessage != null ? deathMessage : "";
         this.deathStyle = resolveDeathStyle(context, localPlayer);
 
-        // Copy snapshot references from the rolling buffer so clears/updates never mutate playback
         for (TickSnapshot snap : recorder.getSnapshots()) {
             this.timeline.add(snap);
         }
+        for (DamageTracker.DamageRecord dr : damageTracker.getRecords()) {
+            this.damageMarkers.add(dr);
+        }
+
+        finishStart(context);
+    }
+
+    /**
+     * Starts playback directly from a deserialized .dcam replay payload (Theater Mode).
+     */
+    public void startOffline(
+            DeathContext context,
+            List<TickSnapshot> loadedTimeline,
+            String deathMessage,
+            int playerEntityId
+    ) {
+        this.timeline.clear();
+        this.damageMarkers.clear();
+        this.ghostedSourceIds.clear();
+        this.context = context;
+        this.localPlayerId = playerEntityId;
+        this.deathMessageText = deathMessage != null ? deathMessage : "";
+        this.deathStyle = GhostManager.DeathStyle.GROUND;
+        this.timeline.addAll(loadedTimeline);
+        finishStart(context);
+    }
+
+    private void finishStart(DeathContext context) {
+        this.freezeFrameActive = false;
+        this.freezeFrameTriggered = false;
+        this.freezeFrameRemaining = 0.0;
+        this.paused = false;
+        this.scrubbing = false;
+        this.manualSpeedOverride = null;
+        this.currentSpeed = 0.35;
 
         if (this.timeline.isEmpty()) {
             this.startTick = context.deathTick();
@@ -59,11 +115,7 @@ public final class ReplaySession {
         this.startTick = this.timeline.get(0).gameTick();
         this.endTick = this.timeline.get(this.timeline.size() - 1).gameTick();
         this.replayTick = Mth.clamp(context.shotStartTick(), this.startTick, this.endTick);
-        this.currentSpeed = 0.35;
-        this.paused = false;
-        this.manualSpeedOverride = null;
 
-        // Always ghost the local player, killer, and direct entity (e.g. arrow)
         this.ghostedSourceIds.add(this.localPlayerId);
         if (context.killerEntityId() >= 0) {
             this.ghostedSourceIds.add(context.killerEntityId());
@@ -72,15 +124,33 @@ public final class ReplaySession {
             this.ghostedSourceIds.add(context.directEntityId());
         }
 
-        // Also include nearby entities from the final snapshot for scene context
-        TickSnapshot lastSnap = this.timeline.get(this.timeline.size() - 1);
+        // Include ANY entity within radius across the ENTIRE timeline (even mobs killed before you died!)
         Vec3 deathPos = context.deathPos();
-        for (EntityFrame frame : lastSnap.frames()) {
-            double dx = frame.x() - deathPos.x;
-            double dy = frame.y() - deathPos.y;
-            double dz = frame.z() - deathPos.z;
-            if (dx * dx + dy * dy + dz * dz <= CONTEXT_GHOST_RADIUS_SQ) {
-                this.ghostedSourceIds.add(frame.id());
+        for (TickSnapshot snap : this.timeline) {
+            for (EntityFrame frame : snap.frames()) {
+                double dx = frame.x() - deathPos.x;
+                double dy = frame.y() - deathPos.y;
+                double dz = frame.z() - deathPos.z;
+                if (dx * dx + dy * dy + dz * dz <= CONTEXT_GHOST_RADIUS_SQ) {
+                    this.ghostedSourceIds.add(frame.id());
+                }
+            }
+        }
+        TickSnapshot lastSnap = this.timeline.get(this.timeline.size() - 1);
+
+        // Compute Kill Card telemetry
+        this.killerDistanceMeters = -1.0;
+        this.killerHealthAtDeath = -1.0f;
+        if (context.killerEntityId() >= 0) {
+            EntityFrame killerFrame = lastSnap.findById(context.killerEntityId());
+            if (killerFrame != null) {
+                double dx = killerFrame.x() - deathPos.x;
+                double dy = killerFrame.y() - deathPos.y;
+                double dz = killerFrame.z() - deathPos.z;
+                this.killerDistanceMeters = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                if (killerFrame.isLiving()) {
+                    this.killerHealthAtDeath = killerFrame.health();
+                }
             }
         }
 
@@ -94,10 +164,64 @@ public final class ReplaySession {
     public void advance(double deltaSeconds, double autoSpeedMultiplier) {
         double effectiveSpeed = manualSpeedOverride != null ? manualSpeedOverride : autoSpeedMultiplier;
         this.currentSpeed = effectiveSpeed;
-        if (paused) {
+
+        if (freezeFrameActive) {
+            freezeFrameRemaining -= deltaSeconds;
+            if (freezeFrameRemaining <= 0.0) {
+                freezeFrameActive = false;
+                freezeFrameRemaining = 0.0;
+            }
             return;
         }
+
+        if (paused || scrubbing) {
+            return;
+        }
+
+        double prevTick = this.replayTick;
         this.replayTick = Mth.clamp(this.replayTick + deltaSeconds * 20.0 * effectiveSpeed, startTick, endTick);
+
+        // Trigger 0.6s real-time impact freeze-frame Kill Card at the fatal tick
+        if (!freezeFrameTriggered && context != null
+                && prevTick < endTick - 1.5 && this.replayTick >= endTick - 1.5) {
+            freezeFrameTriggered = true;
+            freezeFrameActive = true;
+            freezeFrameRemaining = FREEZE_FRAME_DURATION_SEC;
+        }
+    }
+
+    public void resetFreezeFrameForLoop() {
+        freezeFrameTriggered = false;
+        freezeFrameActive = false;
+        freezeFrameRemaining = 0.0;
+    }
+
+    public boolean isFreezeFrameActive() {
+        return freezeFrameActive;
+    }
+
+    public double getKillerDistanceMeters() {
+        return killerDistanceMeters;
+    }
+
+    public float getKillerHealthAtDeath() {
+        return killerHealthAtDeath;
+    }
+
+    public String getDeathMessageText() {
+        return deathMessageText;
+    }
+
+    public List<DamageTracker.DamageRecord> getDamageMarkers() {
+        return damageMarkers;
+    }
+
+    public void setScrubbing(boolean scrubbing) {
+        this.scrubbing = scrubbing;
+    }
+
+    public boolean isScrubbing() {
+        return scrubbing;
     }
 
     public boolean isPaused() {
@@ -134,7 +258,7 @@ public final class ReplaySession {
             return "PAUSED";
         }
         if (manualSpeedOverride == null) {
-            return String.format("Auto %.2fx", currentSpeed);
+            return String.format("AUTO %.2fx", currentSpeed);
         }
         return String.format("%.2fx", manualSpeedOverride);
     }
@@ -150,17 +274,76 @@ public final class ReplaySession {
     public void scrubToFraction(double fraction) {
         double clamped = Mth.clamp(fraction, 0.0, 1.0);
         this.replayTick = Mth.lerp(clamped, startTick, endTick);
+        this.freezeFrameActive = false;
     }
 
     public void stepTicks(double deltaTicks) {
         this.replayTick = Mth.clamp(this.replayTick + deltaTicks, startTick, endTick);
+        this.freezeFrameActive = false;
     }
 
-    public void updateGhosts(ClientLevel level, LocalPlayer localPlayer) {
+    public void updateGhosts(ClientLevel level, @Nullable LocalPlayer localPlayer) {
         if (!active || timeline.isEmpty()) {
             return;
         }
         ghostManager.updateGhosts(level, localPlayer, timeline, replayTick, endTick, deathStyle, ghostedSourceIds);
+    }
+
+    // ── Environment isolation queries (for LevelEnvMixin & ClientLevelDataMixin) ──
+
+    @Nullable
+    public Float getInterpolatedRainLevel() {
+        TickSnapshot[] pair = getBracketingSnapshots();
+        if (pair == null) return null;
+        float alpha = getAlpha(pair[0], pair[1]);
+        return Mth.lerp(alpha, pair[0].rainLevel(), pair[1].rainLevel());
+    }
+
+    @Nullable
+    public Float getInterpolatedThunderLevel() {
+        TickSnapshot[] pair = getBracketingSnapshots();
+        if (pair == null) return null;
+        float alpha = getAlpha(pair[0], pair[1]);
+        return Mth.lerp(alpha, pair[0].thunderLevel(), pair[1].thunderLevel());
+    }
+
+    @Nullable
+    public Long getInterpolatedDayTime() {
+        TickSnapshot[] pair = getBracketingSnapshots();
+        if (pair == null) return null;
+        double alpha = getAlpha(pair[0], pair[1]);
+        return Math.round(Mth.lerp(alpha, (double) pair[0].dayTime(), (double) pair[1].dayTime()));
+    }
+
+    @Nullable
+    public Long getFrozenGameTime() {
+        TickSnapshot[] pair = getBracketingSnapshots();
+        if (pair == null) return null;
+        return pair[0].gameTick();
+    }
+
+    @Nullable
+    private TickSnapshot[] getBracketingSnapshots() {
+        if (!active || timeline.isEmpty()) {
+            return null;
+        }
+        TickSnapshot prev = timeline.get(0);
+        TickSnapshot next = prev;
+        for (int i = 0; i < timeline.size(); i++) {
+            TickSnapshot s = timeline.get(i);
+            if (s.gameTick() <= replayTick) {
+                prev = s;
+                next = (i + 1 < timeline.size()) ? timeline.get(i + 1) : s;
+            } else {
+                break;
+            }
+        }
+        return new TickSnapshot[]{prev, next};
+    }
+
+    private float getAlpha(TickSnapshot prev, TickSnapshot next) {
+        double span = next.gameTick() - prev.gameTick();
+        return span > 1e-4 ? (float) Mth.clamp((replayTick - prev.gameTick()) / span, 0.0, 1.0) : 0.0f;
     }
 
     private static GhostManager.DeathStyle resolveDeathStyle(DeathContext ctx, LocalPlayer player) {
@@ -174,30 +357,38 @@ public final class ReplaySession {
         return GhostManager.DeathStyle.GROUND;
     }
 
-    /**
-     * Returns recorded entity IDs within the given radius of the death spot
-     * (excluding the local player and projectiles) for fun bystander camera angles.
-     */
     public List<Integer> getNearbyBystanderIds(double radius) {
-        List<Integer> result = new ArrayList<>();
+        List<Integer> preferred = new ArrayList<>();
+        List<Integer> fallback = new ArrayList<>();
         if (timeline.isEmpty() || context == null) {
-            return result;
+            return preferred;
         }
         double rSq = radius * radius;
         Vec3 deathPos = context.deathPos();
-        TickSnapshot last = timeline.get(timeline.size() - 1);
-        for (EntityFrame frame : last.frames()) {
-            if (frame.isLocalPlayer() || frame.isProjectile()) {
-                continue;
-            }
-            double dx = frame.x() - deathPos.x;
-            double dy = frame.y() - deathPos.y;
-            double dz = frame.z() - deathPos.z;
-            if (dx * dx + dy * dy + dz * dz <= rSq) {
-                result.add(frame.id());
+        int killerId = context.killerEntityId();
+        int directId = context.directEntityId();
+        it.unimi.dsi.fastutil.ints.IntOpenHashSet seen = new it.unimi.dsi.fastutil.ints.IntOpenHashSet();
+
+        for (int i = timeline.size() - 1; i >= 0; i--) {
+            for (EntityFrame frame : timeline.get(i).frames()) {
+                int id = frame.id();
+                if (frame.isLocalPlayer() || frame.isProjectile() || !seen.add(id)) {
+                    continue;
+                }
+                double dx = frame.x() - deathPos.x;
+                double dy = frame.y() - deathPos.y;
+                double dz = frame.z() - deathPos.z;
+                if (dx * dx + dy * dy + dz * dz > rSq) {
+                    continue;
+                }
+                if (id == killerId || id == directId) {
+                    fallback.add(id);
+                } else {
+                    preferred.add(id);
+                }
             }
         }
-        return result;
+        return !preferred.isEmpty() ? preferred : fallback;
     }
 
     public String getEntityTypeName(int entityId) {
@@ -217,78 +408,53 @@ public final class ReplaySession {
     public void stop(@Nullable ClientLevel level) {
         ghostManager.clear(level);
         timeline.clear();
+        damageMarkers.clear();
         ghostedSourceIds.clear();
         context = null;
         active = false;
+        freezeFrameActive = false;
     }
 
     public boolean hasEntity(int entityId) {
-        if (entityId < 0) {
-            return false;
-        }
+        if (entityId < 0) return false;
         for (TickSnapshot snap : timeline) {
-            if (snap.findById(entityId) != null) {
-                return true;
-            }
+            if (snap.findById(entityId) != null) return true;
         }
         return false;
     }
 
     public double findFirstTick(int entityId, double fallback) {
-        if (entityId < 0) {
-            return fallback;
-        }
+        if (entityId < 0) return fallback;
         for (TickSnapshot snap : timeline) {
-            if (snap.findById(entityId) != null) {
-                return snap.gameTick();
-            }
+            if (snap.findById(entityId) != null) return snap.gameTick();
         }
         return fallback;
     }
 
     public double findLastTick(int entityId, double fallback) {
-        if (entityId < 0) {
-            return fallback;
-        }
+        if (entityId < 0) return fallback;
         for (int i = timeline.size() - 1; i >= 0; i--) {
             TickSnapshot snap = timeline.get(i);
-            if (snap.findById(entityId) != null) {
-                return snap.gameTick();
-            }
+            if (snap.findById(entityId) != null) return snap.gameTick();
         }
         return fallback;
     }
 
-    /**
-     * Finds the first tick where a melee attacker swung near the end of the timeline,
-     * falling back to endTick - 12.
-     */
     public double findStrikeTick(int killerId) {
         double fallback = Math.max(startTick, endTick - 12.0);
-        if (killerId < 0) {
-            return fallback;
-        }
+        if (killerId < 0) return fallback;
         for (int i = timeline.size() - 1; i >= 0; i--) {
             TickSnapshot snap = timeline.get(i);
-            if (endTick - snap.gameTick() > 40) {
-                break;
-            }
+            if (endTick - snap.gameTick() > 40) break;
             EntityFrame frame = snap.findById(killerId);
-            if (frame != null && frame.swing() > 0.05f) {
-                return snap.gameTick();
-            }
+            if (frame != null && frame.swing() > 0.05f) return snap.gameTick();
         }
         return fallback;
     }
 
-    /**
-     * Returns linearly interpolated position for an entity at fractional replayTick, or null if absent.
-     */
     @Nullable
     public Vec3 getInterpolatedPos(int entityId, double tick) {
-        if (entityId < 0 || timeline.isEmpty()) {
-            return null;
-        }
+        if (entityId < 0 || timeline.isEmpty()) return null;
         EntityFrame prev = null;
         long prevTick = 0;
         EntityFrame next = null;
@@ -296,9 +462,7 @@ public final class ReplaySession {
 
         for (TickSnapshot snap : timeline) {
             EntityFrame f = snap.findById(entityId);
-            if (f == null) {
-                continue;
-            }
+            if (f == null) continue;
             if (snap.gameTick() <= tick) {
                 prev = f;
                 prevTick = snap.gameTick();
@@ -309,15 +473,9 @@ public final class ReplaySession {
             }
         }
 
-        if (prev == null && next == null) {
-            return null;
-        }
-        if (prev == null) {
-            return new Vec3(next.x(), next.y(), next.z());
-        }
-        if (next == null || nextTick == prevTick) {
-            return new Vec3(prev.x(), prev.y(), prev.z());
-        }
+        if (prev == null && next == null) return null;
+        if (prev == null) return new Vec3(next.x(), next.y(), next.z());
+        if (next == null || nextTick == prevTick) return new Vec3(prev.x(), prev.y(), prev.z());
         double alpha = Mth.clamp((tick - prevTick) / (double) (nextTick - prevTick), 0.0, 1.0);
         return new Vec3(
                 Mth.lerp(alpha, prev.x(), next.x()),
@@ -328,16 +486,12 @@ public final class ReplaySession {
 
     @Nullable
     public Vec3 getInterpolatedVelocity(int entityId, double tick) {
-        if (entityId < 0 || timeline.isEmpty()) {
-            return null;
-        }
+        if (entityId < 0 || timeline.isEmpty()) return null;
         EntityFrame closest = null;
         double bestDiff = Double.MAX_VALUE;
         for (TickSnapshot snap : timeline) {
             EntityFrame f = snap.findById(entityId);
-            if (f == null) {
-                continue;
-            }
+            if (f == null) continue;
             double diff = Math.abs(snap.gameTick() - tick);
             if (diff < bestDiff) {
                 bestDiff = diff;
@@ -345,6 +499,10 @@ public final class ReplaySession {
             }
         }
         return closest != null ? new Vec3(closest.vx(), closest.vy(), closest.vz()) : null;
+    }
+
+    public List<TickSnapshot> getTimeline() {
+        return timeline;
     }
 
     public int getLocalPlayerId() {
